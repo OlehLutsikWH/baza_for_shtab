@@ -19,7 +19,7 @@ export function createSupabaseBotStore(sb: SB): BotStore {
     async vehicles() {
       const [vs, jobs, parts] = await Promise.all([
         q<Omit<BotVehicle, 'open_jobs' | 'parts_waiting'>[]>(sb.from('base_vehicles').select('id, name, status, blocker, next_step, responsible, status_updated_at, military_unit').order('id'), 'Авто'),
-        q<{ vehicle_id: string }[]>(sb.from('base_jobs').select('vehicle_id').neq('status', 'Завершено'), 'Роботи'),
+        q<{ vehicle_id: string }[]>(sb.from('base_jobs').select('vehicle_id').not('status', 'in', '("Завершено","Скасовано")'), 'Роботи'),
         q<{ vehicle_id: string }[]>(sb.from('base_parts').select('vehicle_id').eq('status', 'Замовлено'), 'Запчастини'),
       ]);
       const count = (rows: { vehicle_id: string }[]) => rows.reduce<Record<string, number>>((a, r) => ((a[r.vehicle_id] = (a[r.vehicle_id] ?? 0) + 1), a), {});

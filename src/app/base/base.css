@@ -103,3 +103,13 @@
 .base-pay-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .base-pay-form select{font:inherit;color:var(--b-text);background:var(--b-surface);border:1px solid var(--b-line);border-radius:8px;padding:10px;min-height:44px;flex:1 1 220px;min-width:0}
 .base-now details summary,details.base-now summary{cursor:pointer;font-weight:600;min-height:44px;display:flex;align-items:center}
+/* редагування рядків робіт / запчастин / витрат (керівники) */
+.base-editrow>td{background:var(--b-bg,transparent)}
+.base-editor--row{grid-template-columns:repeat(auto-fill,minmax(170px,1fr));margin-top:0;padding-top:4px;border-top:0}
+.base-editor--row .base-field--wide,.base-editor--row .base-actions{grid-column:1/-1}
+.base-editor .base-field--wide textarea{min-height:60px}
+.base-rowact{white-space:nowrap;width:1%}
+.base-rowact .base-linkbtn{min-height:32px;padding:4px 0}
+.base-root .base-actions button.base-danger{background:transparent;color:var(--b-danger-t,#b42318);border:1px solid currentColor;margin-left:auto}
+/* на вузькому екрані таблиця ширша за екран — форму тримаємо в межах видимої частини */
+.base-editrow>td>form{position:sticky;left:10px;max-width:calc(100vw - 72px);box-sizing:border-box}

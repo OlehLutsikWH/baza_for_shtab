@@ -1,7 +1,11 @@
 // Узгодження розібраного xlsx з базою. Принципи:
 //  • за замовчуванням лише план (dry-run), нічого не пишеться;
-//  • apply додає ЛИШЕ нові рядки; існуючі ніколи не перезаписуються;
+//  • apply додає ЛИШЕ нові рядки; існуючі не перезаписуються;
 //  • відмінності в існуючих рядках показуються як розбіжності (conflicts);
+//  • режим update (--update): таблиця — головне джерело; наявні рядки оновлюються з файлу
+//    (статуси, дати, примітки…), порожня клітинка у файлі НЕ стирає значення в базі,
+//    рядок, у якого у файлі змінилось «ключове» поле (авто, сума, постачальник…), перев'язується
+//    до наявного замість дублю; нічого не видаляється;
 //  • рядки, що порушують довідники/обмеження, відхиляються з причиною, не валять усе.
 import { createHash } from 'node:crypto';
 import type { Parsed, Warn } from './parse';
@@ -10,7 +14,9 @@ export interface Db { query<T = any>(sql: string, params?: any[]): Promise<{ row
 
 export interface Conflict { table: string; id: string; diffs: { field: string; db: unknown; file: unknown }[] }
 export interface Rejected { table: string; row: number; reason: string }
-export interface Orphan { table: string; import_key: string; label: string }
+export interface Orphan { table: string; import_key: string; label: string; id?: number }
+export interface Update { table: string; id: string; set: Record<string, unknown>; label: string; relinked?: boolean }
+export interface SyncOptions { update?: boolean }
 
 export interface Plan {
   inserts: Record<string, Record<string, unknown>[]>;
@@ -19,6 +25,8 @@ export interface Plan {
   rejected: Rejected[];
   orphans: Orphan[];
   warnings: Warn[];
+  updates: Update[];
+  mode: 'insert' | 'update';
 }
 
 const TABLES = ['base_vehicles', 'base_nomenclature', 'base_ref_models', 'base_jobs', 'base_parts', 'base_finance', 'base_documents'] as const;
@@ -29,7 +37,28 @@ const norm = (v: unknown): unknown => {
   if (typeof v === 'number') return Math.round(v * 1e6) / 1e6;
   return v;
 };
-const sameVal = (a: unknown, b: unknown) => JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+const sameVal = (a: unknown, b: unknown) => {
+  const x = norm(a), y = norm(b);
+  // дати з бази (Date або 'YYYY-MM-DDT…') порівнюємо з 'YYYY-MM-DD' у файлі
+  const d = (v: unknown) => v instanceof Date ? v.toISOString().slice(0, 10) : typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(v) ? v.slice(0, 10) : v;
+  // числа з бази можуть прийти рядком ('20000.00')
+  const n = (v: unknown) => typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v) ? Math.round(Number(v) * 1e6) / 1e6 : v;
+  return JSON.stringify(n(d(x))) === JSON.stringify(n(d(y)));
+};
+
+// Поля, які в режимі update оновлюються в наявних рядках (решта — частина ключа рядка).
+const MUTABLE: Record<string, string[]> = {
+  base_vehicles: ['name', 'vehicle_type', 'vin', 'plate', 'status', 'requested_by', 'military_unit', 'purpose', 'received_on', 'handed_over_on', 'notes'],
+  base_jobs: ['status', 'finished_on', 'location', 'notes'],
+  base_parts: ['status', 'received_on', 'notes', 'qty'],
+  base_finance: ['purpose', 'pay_status', 'contact', 'paid_to_dejure', 'paid_to_defacto', 'notes'],
+};
+// Чим рядок «той самий», навіть якщо ключові поля у файлі змінились (для перев'язки, лише режим update).
+const SIGNATURE: Record<string, (r: any) => string> = {
+  base_jobs: r => [r.vehicle_id, r.nomenclature_id, r.description].map(x => norm(x) ?? '').join('␟'),
+  base_parts: r => [r.vehicle_id, r.name, norm(r.qty)].map(x => norm(x) ?? '').join('␟'),
+  base_finance: r => [norm(Number(r.amount)), r.spent_on instanceof Date ? r.spent_on.toISOString().slice(0, 10) : String(r.spent_on ?? '').slice(0, 10), r.person_dejure, r.doc_ref].map(x => norm(x) ?? '').join('␟'),
+};
 const hash = (...parts: unknown[]) =>
   createHash('sha1').update(parts.map(p => String(norm(p) ?? '')).join('␟')).digest('hex').slice(0, 20);
 
@@ -38,11 +67,12 @@ function withOccurrence(base: string, seen: Map<string, number>): string {
   return `${base}#${n}`;
 }
 
-export async function planSync(db: Db, p: Parsed): Promise<Plan> {
+export async function planSync(db: Db, p: Parsed, opts: SyncOptions = {}): Promise<Plan> {
+  const update = !!opts.update;
   const plan: Plan = {
     inserts: Object.fromEntries(TABLES.map(t => [t, []])) as Plan['inserts'],
     unchanged: Object.fromEntries(TABLES.map(t => [t, 0])),
-    conflicts: [], rejected: [], orphans: [], warnings: [...p.warnings],
+    conflicts: [], rejected: [], orphans: [], warnings: [...p.warnings], updates: [], mode: update ? 'update' : 'insert',
   };
   const reject = (table: string, row: number, reason: string) => plan.rejected.push({ table, row, reason });
 
@@ -59,9 +89,15 @@ export async function planSync(db: Db, p: Parsed): Promise<Plan> {
   const loadById = async (table: string, idCol = 'id') =>
     new Map((await db.query<{ j: any }>(`select to_jsonb(t) as j from ${table} t`)).rows.map(r => [String(r.j[idCol]), r.j]));
 
-  const compare = (table: string, id: string, existing: any, row: Record<string, unknown>, fields: string[]) => {
+  const compare = (table: string, id: string, existing: any, row: Record<string, unknown>, fields: string[], label = id) => {
     const diffs = fields.filter(f => !sameVal(existing[f], row[f])).map(f => ({ field: f, db: existing[f] ?? null, file: row[f] ?? null }));
-    if (diffs.length) plan.conflicts.push({ table, id, diffs }); else plan.unchanged[table]++;
+    if (!diffs.length) { plan.unchanged[table]++; return; }
+    if (!update) { plan.conflicts.push({ table, id, diffs }); return; }
+    // update: переносимо з файлу лише непорожні значення; порожня клітинка у файлі значення в базі не стирає
+    const set = Object.fromEntries(diffs.filter(d => norm(d.file) !== null).map(d => [d.field, d.file]));
+    const kept = diffs.filter(d => norm(d.file) === null);
+    if (Object.keys(set).length) plan.updates.push({ table, id, set, label }); else plan.unchanged[table]++;
+    if (kept.length) plan.conflicts.push({ table, id, diffs: kept });
   };
 
   // ---- Номенклатура
@@ -116,9 +152,33 @@ export async function planSync(db: Db, p: Parsed): Promise<Plan> {
       const b = build(r, seen);
       if (typeof b === 'string') { reject(table, r._row, b); continue; }
       fileKeys.add(b.key);
-      if (ex.has(b.key)) plan.unchanged[table]++; else plan.inserts[table].push({ ...b.row, import_key: b.key });
+      const found = ex.get(b.key);
+      if (!found) { plan.inserts[table].push({ ...b.row, import_key: b.key }); continue; }
+      if (update && MUTABLE[table]) compare(table, String(found.id), found, b.row, MUTABLE[table], `${found.vehicle_id ?? ''} ${b.label}`.trim());
+      else plan.unchanged[table]++;
     }
-    for (const [k, j] of ex) if (!fileKeys.has(k)) plan.orphans.push({ table, import_key: k, label: `${j.vehicle_id ?? ''} ${j.description ?? j.name ?? j.purpose ?? ''}`.trim() });
+    const orphans: Orphan[] = [];
+    for (const [k, j] of ex) if (!fileKeys.has(k)) orphans.push({ table, import_key: k, id: Number(j.id), label: `${j.vehicle_id ?? ''} ${j.description ?? j.name ?? j.purpose ?? ''}`.trim() });
+    if (update && SIGNATURE[table]) {
+      // перев'язка: новий рядок файлу ↔ рядок бази без пари, з однаковим «підписом» (рівно один до одного)
+      const sig = SIGNATURE[table];
+      const exById = new Map([...ex.values()].map(j => [Number(j.id), j]));
+      const bySig = (rows: any[]) => rows.reduce<Map<string, any[]>>((m, r) => { const s = sig(r); m.set(s, [...(m.get(s) ?? []), r]); return m; }, new Map());
+      const insBySig = bySig(plan.inserts[table]);
+      const orphBySig = bySig(orphans.map(o => ({ ...exById.get(o.id!), __orphan: o })));
+      for (const [s, ins] of insBySig) {
+        const orph = orphBySig.get(s);
+        if (ins.length !== 1 || orph?.length !== 1) continue;
+        const row = ins[0], old = orph[0], o: Orphan = old.__orphan;
+        const set = Object.fromEntries(Object.entries(row).filter(([f, v]) => f !== 'import_key' && norm(v) !== null && !sameVal(old[f], v)));
+        set.import_key = row.import_key;
+        if (table === 'base_finance' && 'vehicle_id' in set) set.scope = row.vehicle_id ? 'vehicle' : row.scope;
+        plan.updates.push({ table, id: String(o.id), set, label: o.label, relinked: true });
+        plan.inserts[table] = plan.inserts[table].filter(x => x !== row);
+        orphans.splice(orphans.indexOf(o), 1);
+      }
+    }
+    plan.orphans.push(...orphans);
   };
   const needVeh = (id: string) => vehIds.has(id) ? null : `Авто ${id} немає ні у файлі (прийнятому), ні в базі`;
 
@@ -173,6 +233,7 @@ const JSON_COLS = new Set(['legacy_links']);
 
 export async function applyPlan(db: Db, plan: Plan): Promise<Record<string, number>> {
   const done: Record<string, number> = {};
+  const updates = plan.updates ?? [];
   await db.query('begin');
   try {
     // порядок важливий: батьківські таблиці перед дочірніми
@@ -184,6 +245,15 @@ export async function applyPlan(db: Db, plan: Plan): Promise<Record<string, numb
         await db.query(`insert into ${t} (${cols.join(',')}) values (${ph.join(',')})`, vals);
       }
       done[t] = plan.inserts[t].length;
+      const ups = updates.filter(u => u.table === t);
+      for (const u of ups) {
+        const cols = Object.keys(u.set);
+        if (!cols.length) continue;
+        const sets = cols.map((c, i) => `${c} = ${JSON_COLS.has(c) ? `$${i + 1}::jsonb` : `$${i + 1}`}`);
+        const vals = cols.map(c => JSON_COLS.has(c) && u.set[c] != null ? JSON.stringify(u.set[c]) : u.set[c] ?? null);
+        await db.query(`update ${t} set ${sets.join(', ')} where id = $${cols.length + 1}`, [...vals, u.id]);
+      }
+      done[`${t}:updated`] = ups.length;
     }
     await db.query('commit');
   } catch (e) { await db.query('rollback'); throw e; }
@@ -195,10 +265,18 @@ export function formatReport(plan: Plan, applied?: Record<string, number>): stri
   L.push(applied ? '=== ІМПОРТ ВИКОНАНО ===' : '=== ПЛАН ІМПОРТУ (нічого не записано) ===');
   for (const t of TABLES) {
     const n = plan.inserts[t].length;
-    L.push(`${t}: нових ${n}${applied ? ` (записано ${applied[t] ?? 0})` : ''}, без змін ${plan.unchanged[t]}`);
+    const u = (plan.updates ?? []).filter(x => x.table === t).length;
+    L.push(`${t}: нових ${n}${applied ? ` (записано ${applied[t] ?? 0})` : ''}${u ? `, оновити ${u}${applied ? ` (оновлено ${applied[`${t}:updated`] ?? 0})` : ''}` : ''}, без змін ${plan.unchanged[t]}`);
+  }
+  if (plan.updates?.length) {
+    L.push('', `ОНОВЛЕННЯ наявних рядків з файлу: ${plan.updates.length}`);
+    for (const x of plan.updates.slice(0, 200)) {
+      L.push(`  ${x.table} #${x.id} ${x.label}${x.relinked ? ' (перев\'язано: у файлі змінились ключові поля)' : ''}`);
+      for (const [f, v] of Object.entries(x.set)) if (f !== 'import_key') L.push(`    ${f} → «${v ?? ''}»`);
+    }
   }
   if (plan.conflicts.length) {
-    L.push('', `РОЗБІЖНОСТІ з наявними даними (НЕ перезаписано): ${plan.conflicts.length}`);
+    L.push('', `РОЗБІЖНОСТІ з наявними даними (НЕ перезаписано${plan.mode === 'update' ? '; тут лише поля, порожні у файлі' : ''}): ${plan.conflicts.length}`);
     for (const c of plan.conflicts.slice(0, 50)) {
       L.push(`  ${c.table} ${c.id}`);
       for (const d of c.diffs) L.push(`    ${d.field}: у базі «${d.db ?? ''}» ≠ у файлі «${d.file ?? ''}»`);

@@ -24,6 +24,7 @@ export interface FinanceItem {
   legacy_links: LegacyLink[] | null;
   /** Стаття витрати з довідника finance_category; null — ще не вказано */
   category: string | null;
+  notes?: string | null;
 }
 export interface DocumentItem {
   id: number; vehicle_id: string; doc_type: string | null; storage_path: string | null; legacy_links: LegacyLink[] | null;
@@ -43,6 +44,19 @@ export interface VehicleDetail {
 export type PaymentTarget = { scope: 'vehicle'; vehicle_id: string } | { scope: 'shared' | 'general' };
 
 export interface StatusPatch { status?: string; blocker?: string | null; next_step?: string | null; responsible?: string | null }
+
+/** Дані картки авто, які керівник може виправити (статус і «що з машиною» — через StatusPatch). */
+export interface VehiclePatch {
+  name?: string; vehicle_type?: string | null; vin?: string | null; plate?: string | null;
+  requested_by?: string | null; military_unit?: string | null; purpose?: string | null;
+  received_on?: string | null; handed_over_on?: string | null; notes?: string | null;
+}
+export interface NewVehicle extends VehiclePatch { id: string; name: string; status?: string }
+export type JobPatch = Partial<Pick<Job, 'description' | 'executor' | 'location' | 'status' | 'started_on' | 'finished_on' | 'notes'>>;
+export type PartPatch = Partial<Pick<Part, 'name' | 'qty' | 'status' | 'supplier' | 'cost_total' | 'ordered_on' | 'received_on' | 'notes'>>;
+export type FinancePatch = Partial<Pick<FinanceItem, 'amount' | 'spent_on' | 'purpose' | 'doc_ref' | 'person_dejure' | 'pay_status' | 'paid_on' | 'notes'>>;
+/** Довідники значень (base_ref_values.kind). */
+export type RefKind = 'vehicle_status' | 'vehicle_type' | 'job_status' | 'part_status' | 'pay_status';
 
 export interface NewJob { vehicle_id: string; description: string; executor?: string | null; location?: string | null; status?: string; notes?: string | null }
 export interface NewPart { vehicle_id: string; name: string; qty: number; supplier?: string | null; status?: string; notes?: string | null }
@@ -90,6 +104,18 @@ export interface BaseApi {
   /** Фото авто з його папки «АВТО-0XX …» на Google Drive (бачать усі члени команди). */
   listVehiclePhotos(vehicleId: string): Promise<VehiclePhotos>;
   addPart(input: NewPart): Promise<Part>;
+
+  // ---- Редагування (лише керівники «Бази»; права — RLS base_003) ----
+  /** Значення довідника (статуси робіт, запчастин, оплат, типи авто). */
+  refValues(kind: RefKind): Promise<string[]>;
+  createVehicle(input: NewVehicle): Promise<Vehicle>;
+  updateVehicle(id: string, patch: VehiclePatch): Promise<Vehicle>;
+  updateJob(id: number, patch: JobPatch): Promise<Job>;
+  deleteJob(id: number): Promise<void>;
+  updatePart(id: number, patch: PartPatch): Promise<Part>;
+  deletePart(id: number): Promise<void>;
+  updateFinance(id: number, patch: FinancePatch): Promise<FinanceItem>;
+  deleteFinance(id: number): Promise<void>;
 
   // ---- Звіт для донорів (лише керівники) ----
   /** Чернетка/звіт по авто; null — звіту ще немає або немає прав. */

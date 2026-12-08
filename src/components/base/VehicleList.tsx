@@ -2,9 +2,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useBaseApi } from '../../lib/base/context';
-import type { VehicleSummary } from '../../lib/base/types';
+import type { Role, VehicleSummary } from '../../lib/base/types';
 import { EMPTY_FILTER, ageLabel, filterVehicles, isStale, sortForAttention, type ListFilter } from '../../lib/base/format';
 import { StatusBadge } from './StatusBadge';
+import { NewVehicleForm } from './EditForms';
 
 export function VehicleList({ now: nowProp }: { now?: Date }) {
   const api = useBaseApi();
@@ -13,11 +14,14 @@ export function VehicleList({ now: nowProp }: { now?: Date }) {
   const [statuses, setStatuses] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [f, setF] = useState<ListFilter>(EMPTY_FILTER);
+  const [role, setRole] = useState<Role>('member');
+  const [types, setTypes] = useState<string[]>([]);
+  const [adding, setAdding] = useState(false);
 
   useEffect(() => {
     let off = false;
-    Promise.all([api.listVehicles(), api.statuses()])
-      .then(([l, s]) => { if (!off) { setList(l); setStatuses(s); } })
+    Promise.all([api.listVehicles(), api.statuses(), api.role()])
+      .then(([l, s, r]) => { if (!off) { setList(l); setStatuses(s); setRole(r); } })
       .catch(e => { if (!off) setError(e instanceof Error ? e.message : String(e)); });
     return () => { off = true; };
   }, [api]);
@@ -28,9 +32,18 @@ export function VehicleList({ now: nowProp }: { now?: Date }) {
   if (error) return <p role="alert" className="base-error">Не вдалося завантажити: {error}</p>;
   if (!list) return <p className="base-muted">Завантаження…</p>;
 
+  async function openAdd() {
+    try { setTypes(await api.refValues('vehicle_type')); } catch { setTypes([]); }
+    setAdding(true);
+  }
+
   return (
     <section aria-labelledby="cars-h">
       <h1 id="cars-h" className="base-h1">Автомобілі</h1>
+      {role === 'head' && (adding
+        ? <NewVehicleForm existingIds={list.map(v => v.id)} types={types} statuses={statuses} onCancel={() => setAdding(false)}
+            onCreated={v => { setList([...list, { ...v, open_jobs: 0, parts_to_get: 0 }]); setAdding(false); }} />
+        : <p><button type="button" className="base-primary" onClick={openAdd}>+ Нове авто</button></p>)}
       <form className="base-filters" onSubmit={e => e.preventDefault()} role="search">
         <label className="base-field base-field--grow">
           <span>Пошук</span>

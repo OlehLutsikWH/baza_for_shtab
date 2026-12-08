@@ -3,7 +3,8 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { useBaseApi } from '../../lib/base/context';
 import type { LegacyLink, Role, Vehicle, VehicleDetail } from '../../lib/base/types';
-import { FINAL_STATUSES, ageLabel, financeTotals, formatDate, formatMoney, isStale, partsToGet } from '../../lib/base/format';
+import { FINAL_STATUSES, ageLabel, financeTotals, formatDate, formatMoney, isOpenJob, isStale, partsToGet } from '../../lib/base/format';
+import { FinanceForm, JobForm, PartForm, VehicleEditor } from './EditForms';
 import { StatusBadge } from './StatusBadge';
 import { StatusEditor } from './StatusEditor';
 import { DonorReportPanel } from './DonorReportPanel';
@@ -28,6 +29,16 @@ function FileLink({ path }: { path: string }) {
   return <><button type="button" className="base-linkbtn" onClick={open}>{path.split('/').pop()}</button>{err && <span role="alert" className="base-error"> {err}</span>}</>;
 }
 
+type Editing = { kind: 'job' | 'part' | 'fin'; id: number } | null;
+interface Refs { job: string[]; part: string[]; pay: string[]; types: string[]; vehicles: { id: string; name: string }[] }
+
+function EditButton({ label, onClick }: { label: string; onClick: () => void }) {
+  return <td className="base-rowact"><button type="button" className="base-linkbtn" aria-label={label} onClick={onClick}>Змінити</button></td>;
+}
+function EditRow({ cols, children }: { cols: number; children: ReactNode }) {
+  return <tr className="base-editrow"><td colSpan={cols}>{children}</td></tr>;
+}
+
 function Table({ head, children, empty }: { head: string[]; children: ReactNode[]; empty: string }) {
   if (children.length === 0) return <p className="base-empty">{empty}</p>;
   return (
@@ -48,6 +59,9 @@ export function VehicleDetailView({ id, now: nowProp, initialTab }: { id: string
   const [tab, setTab] = useState<Tab>(initialTab === 'report' ? 'report' : initialTab === 'photos' ? 'photos' : 'jobs');
   const [hasReport, setHasReport] = useState(false);
   const [reportNotice, setReportNotice] = useState(false);
+  const [editing, setEditing] = useState<Editing>(null);
+  const [editVehicle, setEditVehicle] = useState(false);
+  const [refs, setRefs] = useState<Refs | null>(null);
 
   useEffect(() => {
     if (!id) { setDetail(null); return; }
@@ -57,6 +71,16 @@ export function VehicleDetailView({ id, now: nowProp, initialTab }: { id: string
       .catch(e => { if (!off) setError(e instanceof Error ? e.message : String(e)); });
     return () => { off = true; };
   }, [api, id]);
+
+  // довідники для форм редагування — лише керівникам
+  useEffect(() => {
+    if (role !== 'head') return;
+    let off = false;
+    Promise.all([api.refValues('job_status'), api.refValues('part_status'), api.refValues('pay_status'), api.refValues('vehicle_type'), api.listVehicles()])
+      .then(([job, part, pay, types, vs]) => { if (!off) setRefs({ job, part, pay, types, vehicles: vs.map(v => ({ id: v.id, name: v.name })) }); })
+      .catch(() => { /* без довідників форми просто не відкриваються */ });
+    return () => { off = true; };
+  }, [api, role]);
 
   const back = <Link href="/base/cars/" className="base-back">← До списку авто</Link>;
   if (error) return <>{back}<p role="alert" className="base-error">Не вдалося завантажити: {error}</p></>;
@@ -68,7 +92,10 @@ export function VehicleDetailView({ id, now: nowProp, initialTab }: { id: string
   const stale = isStale(v, now);
   const toGet = partsToGet(parts);
   const fin = finance ? financeTotals(finance) : null;
-  const openJobs = jobs.filter(j => j.status !== 'Завершено');
+  const openJobs = jobs.filter(isOpenJob);
+  const canEdit = isHead && !!refs;
+  const isEditing = (kind: 'job' | 'part' | 'fin', rid: number) => editing?.kind === kind && editing.id === rid;
+  const patchDetail = (p: Partial<VehicleDetail>) => { setDetail({ ...detail, ...p }); setEditing(null); };
   const tabs: { key: Tab; label: string; count?: number }[] = [
     { key: 'jobs', label: 'Роботи', count: jobs.length },
     { key: 'parts', label: 'Запчастини', count: parts.length },
@@ -119,6 +146,11 @@ export function VehicleDetailView({ id, now: nowProp, initialTab }: { id: string
         {fin && <li className={fin.pending > 0 ? 'base-tile--warn' : ''}><b>{formatMoney(fin.pending)}</b><span>очікує оплати</span></li>}
       </ul>
 
+      {editVehicle && refs ? (
+        <VehicleEditor vehicle={v} types={refs.types} onCancel={() => setEditVehicle(false)}
+          onSaved={nv => { setDetail({ ...detail, vehicle: nv }); setEditVehicle(false); }} />
+      ) : <>
+      {canEdit && <p><button type="button" className="base-linkbtn" onClick={() => setEditVehicle(true)}>Редагувати дані авто</button></p>}
       <dl className="base-dl base-dl--cols">
         <dt>VIN</dt><dd>{v.vin ?? '—'}</dd>
         <dt>Держномер</dt><dd>{v.plate ?? '—'}</dd>
@@ -128,6 +160,7 @@ export function VehicleDetailView({ id, now: nowProp, initialTab }: { id: string
         <dt>Передано</dt><dd>{formatDate(v.handed_over_on)}</dd>
         {v.notes && <><dt>Примітки</dt><dd>{v.notes}</dd></>}
       </dl>
+      </>}
 
       <div role="tablist" className="base-tabs" aria-label="Розділи картки">
         {tabs.map(t => (
@@ -139,28 +172,50 @@ export function VehicleDetailView({ id, now: nowProp, initialTab }: { id: string
       </div>
       <div role="tabpanel" id="base-panel" aria-labelledby={`tab-${active}`} className="base-panel">
         {active === 'jobs' && (
-          <Table head={['Робота', 'Статус', 'Виконавець', 'Місце', 'Початок', 'Кінець', 'Днів']} empty="Робіт ще немає.">
-            {jobs.map(j => <tr key={j.id}>
+          <Table head={['Робота', 'Статус', 'Виконавець', 'Місце', 'Початок', 'Кінець', 'Днів', ...(canEdit ? [''] : [])]} empty="Робіт ще немає.">
+            {jobs.map(j => isEditing('job', j.id) ? (
+              <EditRow key={j.id} cols={8}>
+                <JobForm job={j} statuses={refs!.job} onCancel={() => setEditing(null)}
+                  onSaved={nj => patchDetail({ jobs: jobs.map(x => x.id === nj.id ? nj : x) })}
+                  onDeleted={rid => patchDetail({ jobs: jobs.filter(x => x.id !== rid) })} />
+              </EditRow>
+            ) : <tr key={j.id}>
               <td>{j.description ?? '—'}{j.notes && <div className="base-muted">{j.notes}</div>}</td>
               <td><StatusBadge value={j.status} /></td><td>{j.executor ?? '—'}</td><td>{j.location ?? '—'}</td>
-              <td>{formatDate(j.started_on)}</td><td>{formatDate(j.finished_on)}</td><td>{j.duration_days ?? '—'}</td></tr>)}
+              <td>{formatDate(j.started_on)}</td><td>{formatDate(j.finished_on)}</td><td>{j.duration_days ?? '—'}</td>
+              {canEdit && <EditButton label={`Змінити роботу ${j.description ?? ''}`} onClick={() => setEditing({ kind: 'job', id: j.id })} />}</tr>)}
           </Table>
         )}
         {active === 'parts' && (
-          <Table head={['Запчастина', 'К-сть', 'Статус', 'Постачальник', 'Замовлено', 'Отримано']} empty="Запчастин ще немає.">
-            {parts.map(p => <tr key={p.id}>
+          <Table head={['Запчастина', 'К-сть', 'Статус', 'Постачальник', 'Замовлено', 'Отримано', ...(canEdit ? [''] : [])]} empty="Запчастин ще немає.">
+            {parts.map(p => isEditing('part', p.id) ? (
+              <EditRow key={p.id} cols={7}>
+                <PartForm part={p} statuses={refs!.part} onCancel={() => setEditing(null)}
+                  onSaved={np => patchDetail({ parts: parts.map(x => x.id === np.id ? np : x) })}
+                  onDeleted={rid => patchDetail({ parts: parts.filter(x => x.id !== rid) })} />
+              </EditRow>
+            ) : <tr key={p.id}>
               <td>{p.name}{p.notes && <div className="base-muted">{p.notes}</div>}</td><td>{p.qty}</td><td><StatusBadge value={p.status} /></td>
-              <td>{p.supplier ?? '—'}</td><td>{formatDate(p.ordered_on)}</td><td>{formatDate(p.received_on)}</td></tr>)}
+              <td>{p.supplier ?? '—'}</td><td>{formatDate(p.ordered_on)}</td><td>{formatDate(p.received_on)}</td>
+              {canEdit && <EditButton label={`Змінити запчастину ${p.name}`} onClick={() => setEditing({ kind: 'part', id: p.id })} />}</tr>)}
           </Table>
         )}
         {active === 'finance' && finance && (
           <>
             <p className="base-muted">Оплачено {formatMoney(fin!.paid)} · очікує {formatMoney(fin!.pending)}</p>
-            <Table head={['Дата', 'На що', 'Сума', 'Джерело', 'Особа', 'Оплата', 'Документ']} empty="Фінансових записів немає.">
-              {finance.map(f => <tr key={f.id}>
-                <td>{formatDate(f.spent_on)}</td><td>{f.purpose ?? '—'}</td><td className="base-num">{formatMoney(f.amount)}</td>
+            <Table head={['Дата', 'На що', 'Сума', 'Джерело', 'Особа', 'Оплата', 'Документ', ...(canEdit ? [''] : [])]} empty="Фінансових записів немає.">
+              {finance.map(f => isEditing('fin', f.id) ? (
+                <EditRow key={f.id} cols={8}>
+                  <FinanceForm item={f} payStatuses={refs!.pay} vehicles={refs!.vehicles} onCancel={() => setEditing(null)}
+                    // перенесена на іншу машину витрата зникає з цієї картки
+                    onSaved={nf => patchDetail({ finance: nf.vehicle_id === v.id ? finance.map(x => x.id === nf.id ? nf : x) : finance.filter(x => x.id !== nf.id) })}
+                    onDeleted={rid => patchDetail({ finance: finance.filter(x => x.id !== rid) })} />
+                </EditRow>
+              ) : <tr key={f.id}>
+                <td>{formatDate(f.spent_on)}</td><td>{f.purpose ?? '—'}{f.notes && <div className="base-muted">{f.notes}</div>}</td><td className="base-num">{formatMoney(f.amount)}</td>
                 <td>{f.source ?? '—'}</td><td>{f.person_dejure ?? '—'}</td><td><StatusBadge value={f.pay_status} /></td>
-                <td>{f.doc_ref ?? ''} <Links links={f.legacy_links} /></td></tr>)}
+                <td>{f.doc_ref ?? ''} <Links links={f.legacy_links} /></td>
+                {canEdit && <EditButton label={`Змінити витрату ${formatMoney(f.amount)}`} onClick={() => setEditing({ kind: 'fin', id: f.id })} />}</tr>)}
             </Table>
           </>
         )}
