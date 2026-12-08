@@ -128,7 +128,7 @@ describe('сховище бота на supabase-js', async () => {
     const from = (table: string) => {
       const ops: string[] = [];
       const b: any = {};
-      for (const m of ['select', 'eq', 'neq', 'in', 'order', 'limit', 'update', 'upsert', 'insert', 'delete', 'single']) {
+      for (const m of ['select', 'eq', 'neq', 'not', 'in', 'order', 'limit', 'update', 'upsert', 'insert', 'delete', 'single']) {
         b[m] = (...args: any[]) => { ops.push(`${m}(${args.map(a => JSON.stringify(a)).join(',')})`); return b; };
       }
       b.then = (ok: any) => {

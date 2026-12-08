@@ -62,6 +62,10 @@ export const jobDuration = (j: Pick<Job, 'status' | 'started_on' | 'finished_on'
   j.status === 'Завершено' && j.started_on && j.finished_on
     ? Math.round((Date.parse(j.finished_on) - Date.parse(j.started_on)) / 86_400_000) : null;
 
+/** Робота закрита: зроблена або вже не потрібна. */
+export const CLOSED_JOB_STATUSES = ['Завершено', 'Скасовано'];
+export const isOpenJob = (j: Pick<Job, 'status'>) => !CLOSED_JOB_STATUSES.includes(j.status);
+
 /** Запчастини, які ще треба отримати. */
 export const partsToGet = (parts: Pick<Part, 'status'>[]) => parts.filter(p => p.status === 'Замовлено');
 

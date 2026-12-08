@@ -1,6 +1,6 @@
-import type { DonorReportPatch, DonorReportRow, NewJob, NewPart, Job, Part, BaseApi, Role, StatusPatch, Vehicle, VehicleDetail, VehicleSummary } from './types';
+import type { DonorReportPatch, DonorReportRow, NewJob, NewPart, Job, Part, BaseApi, Role, StatusPatch, Vehicle, VehicleDetail, VehicleSummary, FinanceItem } from './types';
 import { demoData, draftReport } from './demoData';
-import { FINAL_STATUSES } from './format';
+import { FINAL_STATUSES, isOpenJob, jobDuration } from './format';
 import { demoVehiclePhotos } from './demoPhotos';
 
 export type DemoStore = ReturnType<typeof demoData>;
@@ -9,13 +9,14 @@ export type DemoStore = ReturnType<typeof demoData>;
  *  `store` можна передати спільним, щоб зміни не губились при перемиканні ролі. */
 export function createDemoApi(role: Role = 'head', now: () => Date = () => new Date(), store?: DemoStore): BaseApi {
   const d = store ?? demoData(now());
+  const head = () => { if (role !== 'head') throw new Error('Змінювати записи можуть лише керівники'); };
   return {
     role: async () => role,
     statuses: async () => d.statuses,
     async listVehicles(): Promise<VehicleSummary[]> {
       return d.vehicles.map(v => ({
         ...v,
-        open_jobs: d.jobs.filter(j => j.vehicle_id === v.id && j.status !== 'Завершено').length,
+        open_jobs: d.jobs.filter(j => j.vehicle_id === v.id && isOpenJob(j)).length,
         parts_to_get: d.parts.filter(p => p.vehicle_id === v.id && p.status === 'Замовлено').length,
       }));
     },
@@ -48,6 +49,54 @@ export function createDemoApi(role: Role = 'head', now: () => Date = () => new D
         supplier: i.supplier ?? null, cost_total: null, ordered_on: null, received_on: null, notes: i.notes ?? null };
       d.parts.push(p); return p;
     },
+    async refValues(kind) {
+      const refs: Record<string, string[]> = {
+        vehicle_status: d.statuses, vehicle_type: ['Позашляховик', 'Мікроавтобус', 'Пікап', 'Вантажівка', 'Інше'],
+        job_status: ['Заплановано', 'В процесі', 'Завершено', 'Скасовано'],
+        part_status: ['Замовлено', 'Отримано', 'Встановлено', 'Скасовано'],
+        pay_status: ['Очікує оплати', 'Оплачено'],
+      };
+      return refs[kind] ?? [];
+    },
+    async createVehicle(input) {
+      head();
+      if (!/^АВТО-\d{3}$/.test(input.id)) throw new Error('Номер має бути у форматі АВТО-NNN');
+      if (d.vehicles.some(v => v.id === input.id)) throw new Error(`${input.id} уже є`);
+      if (!input.name.trim()) throw new Error('Вкажіть назву');
+      const v: Vehicle = { vehicle_type: null, vin: null, plate: null, requested_by: null, military_unit: null, purpose: null, received_on: null,
+        handed_over_on: null, notes: null, blocker: null, next_step: null, responsible: null, legacy_links: null,
+        ...input, status: input.status ?? 'Прийнято', status_updated_at: now().toISOString() };
+      d.vehicles.push(v); return v;
+    },
+    async updateVehicle(id, patch) {
+      head();
+      const i = d.vehicles.findIndex(v => v.id === id);
+      if (i < 0) throw new Error('Авто не знайдено');
+      if (patch.name !== undefined && !patch.name.trim()) throw new Error('Назва не може бути порожньою');
+      d.vehicles[i] = { ...d.vehicles[i], ...patch }; return d.vehicles[i];
+    },
+    async updateJob(id, patch) {
+      head();
+      const j = d.jobs.find(x => x.id === id); if (!j) throw new Error('Роботу не знайдено');
+      const n = { ...j, ...patch };
+      if (n.started_on && n.finished_on && n.finished_on < n.started_on) throw new Error('Дата закінчення раніше за початок');
+      Object.assign(j, patch, { duration_days: jobDuration(n) }); return { ...j };
+    },
+    async deleteJob(id) { head(); const i = d.jobs.findIndex(x => x.id === id); if (i < 0) throw new Error('Роботу не знайдено'); d.jobs.splice(i, 1); },
+    async updatePart(id, patch) {
+      head();
+      const p = d.parts.find(x => x.id === id); if (!p) throw new Error('Запчастину не знайдено');
+      if (patch.qty !== undefined && !(patch.qty > 0)) throw new Error('Кількість має бути більшою за 0');
+      Object.assign(p, patch); return { ...p };
+    },
+    async deletePart(id) { head(); const i = d.parts.findIndex(x => x.id === id); if (i < 0) throw new Error('Запчастину не знайдено'); d.parts.splice(i, 1); },
+    async updateFinance(id, patch) {
+      head();
+      const f = d.finance.find(x => x.id === id); if (!f) throw new Error('Витрату не знайдено');
+      if (patch.amount !== undefined && !(patch.amount > 0)) throw new Error('Сума має бути більшою за 0');
+      Object.assign(f, patch); return { ...f } as FinanceItem;
+    },
+    async deleteFinance(id) { head(); const i = d.finance.findIndex(x => x.id === id); if (i < 0) throw new Error('Витрату не знайдено'); d.finance.splice(i, 1); },
     async updateVehicleStatus(id, patch: StatusPatch): Promise<Vehicle> {
       if (role !== 'head') throw new Error('Змінювати статус можуть лише керівники');
       const i = d.vehicles.findIndex(v => v.id === id);

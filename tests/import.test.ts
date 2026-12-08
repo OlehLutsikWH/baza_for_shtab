@@ -197,3 +197,88 @@ describe('фінанси без авто', () => {
     await expect(db.exec(`insert into base_finance (scope, vehicle_id, amount) values ('shared','АВТО-001', 1)`)).rejects.toThrow();
   });
 });
+
+describe('оновлення з таблиці (--update)', () => {
+  const q = async (s: string) => (await db.query<any>(s)).rows;
+  const first = async (wb?: (w: ExcelJS.Workbook) => void) => {
+    await applyPlan(db, await planSync(db, await parseWorkbook(await makeWorkbook(wb))));
+  };
+
+  it('без --update нічого наявного не змінюється (як раніше)', async () => {
+    await first();
+    const path2 = await makeWorkbook(wb => { wb.getWorksheet('Ремонтні_роботи')!.getRow(4).getCell(7).value = 'Завершено'; });
+    const plan = await planSync(db, await parseWorkbook(path2));
+    expect(plan.mode).toBe('insert');
+    expect(plan.updates).toHaveLength(0);
+    await applyPlan(db, plan);
+    expect((await q(`select status from base_jobs where description='Невідома робота'`))[0].status).toBe('В процесі');
+  });
+
+  it('оновлює статус, дату й примітку роботи та запчастини; ключ рядка той самий — дублів немає', async () => {
+    await first();
+    const path2 = await makeWorkbook(wb => {
+      const j = wb.getWorksheet('Ремонтні_роботи')!.getRow(4);           // «Невідома робота», В процесі
+      j.getCell(7).value = 'Завершено'; j.getCell(9).value = new Date('2026-09-05T00:00:00Z'); j.getCell(10).value = 'Готово';
+      const p = wb.getWorksheet('Запчастини')!.getRow(2);                // Форсунка, Встановлено
+      p.getCell(6).value = 'Скасовано'; p.getCell(11).value = 'Замовлення скасовано';
+    });
+    const plan = await planSync(db, await parseWorkbook(path2), { update: true });
+    expect(plan.rejected.filter(r => r.table !== 'base_vehicles' && r.table !== 'base_finance' && !/АВТО-999|Кількість/.test(r.reason))).toEqual([]);
+    expect(plan.inserts.base_jobs).toHaveLength(0);
+    expect(plan.inserts.base_parts).toHaveLength(0);
+    await applyPlan(db, plan);
+    expect(await q(`select status, finished_on::text f, notes from base_jobs where description='Невідома робота'`))
+      .toEqual([{ status: 'Завершено', f: '2026-09-05', notes: 'Готово' }]);
+    expect(await q(`select status, notes from base_parts where name='Форсунка'`)).toEqual([{ status: 'Скасовано', notes: 'Замовлення скасовано' }]);
+    expect((await q(`select count(*)::int n from base_jobs`))[0].n).toBe(4);
+  });
+
+  it('оновлює поля авто; порожня клітинка у файлі значення в базі не стирає', async () => {
+    await first();
+    await db.exec(`update base_vehicles set plate = 'ВВ1111ВВ' where id = 'АВТО-002'`);   // є лише в базі
+    const path2 = await makeWorkbook(wb => {
+      const r = wb.getWorksheet('Автомобілі')!.getRow(2);                 // АВТО-001
+      r.getCell(2).value = 'Тест Один Новий'; r.getCell(6).value = 'Передано частині'; r.getCell(4).value = null;
+    });
+    const plan = await planSync(db, await parseWorkbook(path2), { update: true });
+    await applyPlan(db, plan);
+    expect(await q(`select name, status, vin from base_vehicles where id='АВТО-001'`))
+      .toEqual([{ name: 'Тест Один Новий', status: 'Передано частині', vin: 'VIN-ТЕСТ-1' }]);
+    expect((await q(`select plate from base_vehicles where id='АВТО-002'`))[0].plate).toBe('ВВ1111ВВ');
+    expect(formatReport(plan)).toMatch(/ОНОВЛЕННЯ наявних рядків/);
+  });
+
+  it('оплату перенесено на інше авто у файлі — рядок перев\'язується, а не дублюється', async () => {
+    await first();
+    const path2 = await makeWorkbook(wb => { wb.getWorksheet('Фінанси')!.getRow(2).getCell(2).value = 'АВТО-002'; });
+    const plan = await planSync(db, await parseWorkbook(path2), { update: true });
+    expect(plan.inserts.base_finance).toHaveLength(0);
+    expect(plan.orphans.filter(o => o.table === 'base_finance')).toHaveLength(0);
+    expect(plan.updates.some(u => u.table === 'base_finance' && u.relinked && u.set.vehicle_id === 'АВТО-002')).toBe(true);
+    await applyPlan(db, plan);
+    expect(await q(`select vehicle_id, scope from base_finance where amount = 5000`)).toEqual([{ vehicle_id: 'АВТО-002', scope: 'vehicle' }]);
+    expect((await q(`select count(*)::int n from base_finance`))[0].n).toBe(2);
+    // і повторний прогін уже нічого не змінює
+    const again = await planSync(db, await parseWorkbook(path2), { update: true });
+    expect(again.updates).toHaveLength(0);
+    for (const t of Object.keys(again.inserts)) expect(again.inserts[t], t).toHaveLength(0);
+  });
+
+  it('змінений виконавець роботи (частина ключа) — перев\'язка замість дубля', async () => {
+    await first();
+    const path2 = await makeWorkbook(wb => { wb.getWorksheet('Ремонтні_роботи')!.getRow(4).getCell(5).value = 'Майстер Новий'; });
+    const plan = await planSync(db, await parseWorkbook(path2), { update: true });
+    expect(plan.inserts.base_jobs).toHaveLength(0);
+    await applyPlan(db, plan);
+    expect(await q(`select executor from base_jobs where description='Невідома робота'`)).toEqual([{ executor: 'Майстер Новий' }]);
+  });
+
+  it('нічого не видаляє: рядок, якого немає у файлі, лишається і показується у звіті', async () => {
+    await first();
+    const path2 = await makeWorkbook(wb => { wb.getWorksheet('Ремонтні_роботи')!.spliceRows(4, 1); });
+    const plan = await planSync(db, await parseWorkbook(path2), { update: true });
+    await applyPlan(db, plan);
+    expect((await q(`select count(*)::int n from base_jobs where description='Невідома робота'`))[0].n).toBe(1);
+    expect(plan.orphans.some(o => o.label.includes('Невідома робота'))).toBe(true);
+  });
+});

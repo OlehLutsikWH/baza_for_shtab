@@ -2,10 +2,18 @@
 // тут лише запити. Перевіряється на живій базі під час інтеграції (див. INTEGRATION.md).
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DonorReportPatch, DonorReportRow, PendingReport, VehiclePhotos, NewJob, NewPart, BaseApi, Role, StatusPatch, Vehicle, VehicleDetail, VehicleSummary, Job, Part, FinanceItem, DocumentItem } from './types';
+import { CLOSED_JOB_STATUSES } from './format';
 
 function check<T>(res: { data: T | null; error: { message: string } | null }, what: string): T {
   if (res.error) throw new Error(`${what}: ${res.error.message}`);
   return (res.data ?? []) as T;
+}
+
+/** Рівно один змінений рядок. Без прав RLS не дає помилки, а просто нічого не змінює — тоді пояснюємо. */
+function one<T = unknown>(res: { data: unknown[] | null; error: { message: string } | null }, what: string): T {
+  if (res.error) throw new Error(`${what}: ${res.error.message}`);
+  if (!res.data?.length) throw new Error(`${what}: не змінено — немає прав або запис уже видалено`);
+  return res.data[0] as T;
 }
 
 export function createSupabaseApi(sb: SupabaseClient): BaseApi {
@@ -24,7 +32,7 @@ export function createSupabaseApi(sb: SupabaseClient): BaseApi {
     async listVehicles(): Promise<VehicleSummary[]> {
       const [vs, jobs, parts] = await Promise.all([
         sb.from('base_vehicles').select('*').order('id'),
-        sb.from('base_jobs').select('vehicle_id').neq('status', 'Завершено'),
+        sb.from('base_jobs').select('vehicle_id').not('status', 'in', `(${CLOSED_JOB_STATUSES.map(x => `"${x}"`).join(',')})`),
         sb.from('base_parts').select('vehicle_id').eq('status', 'Замовлено'),
       ]);
       const count = (rows: { vehicle_id: string }[]) => rows.reduce<Record<string, number>>((a, r) => ((a[r.vehicle_id] = (a[r.vehicle_id] ?? 0) + 1), a), {});
@@ -111,6 +119,28 @@ export function createSupabaseApi(sb: SupabaseClient): BaseApi {
       if ((await role()) !== 'head') return null;
       return check(await sb.from('base_reports_pending').select('vehicle_id, name, status').order('created_at'), 'Звіти') as PendingReport[];
     },
+    async refValues(kind) {
+      const r = check(await sb.from('base_ref_values').select('value').eq('kind', kind).order('sort'), 'Довідник');
+      return (r as { value: string }[]).map(x => x.value);
+    },
+    async createVehicle(input) {
+      const r = await sb.from('base_vehicles').insert({ status: 'Прийнято', ...input }).select('*').single();
+      if (r.error) throw new Error(`Нове авто: ${r.error.message}`);
+      return r.data as Vehicle;
+    },
+    async updateVehicle(id, patch) {
+      return one<Vehicle>(await sb.from('base_vehicles').update(patch).eq('id', id).select('*'), 'Дані авто');
+    },
+    async updateJob(id, patch) {
+      one(await sb.from('base_jobs').update(patch).eq('id', id).select('id'), 'Робота');
+      // з view — щоб повернути й «днів»
+      return one<Job>(await sb.from('base_jobs_v').select('*').eq('id', id), 'Робота');
+    },
+    async deleteJob(id) { one(await sb.from('base_jobs').delete().eq('id', id).select('id'), 'Видалення роботи'); },
+    async updatePart(id, patch) { return one<Part>(await sb.from('base_parts').update(patch).eq('id', id).select('*'), 'Запчастина'); },
+    async deletePart(id) { one(await sb.from('base_parts').delete().eq('id', id).select('id'), 'Видалення запчастини'); },
+    async updateFinance(id, patch) { return one<FinanceItem>(await sb.from('base_finance').update(patch).eq('id', id).select('*'), 'Витрата'); },
+    async deleteFinance(id) { one(await sb.from('base_finance').delete().eq('id', id).select('id'), 'Видалення витрати'); },
     async updateVehicleStatus(id, patch: StatusPatch): Promise<Vehicle> {
       const r = await sb.from('base_vehicles').update(patch).eq('id', id).select('*').single();
       if (r.error) throw new Error(`Збереження: ${r.error.message}`);
